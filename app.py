@@ -9,6 +9,7 @@ from streamlit_mic_recorder import mic_recorder
 
 import db
 import changes
+import assignment_actions
 from voice import transcribe_wav
 from scheduling import assignment_label, calendar_events, group_assignments, result_counts, shift_month
 
@@ -38,18 +39,22 @@ def show_feedback():
     if not results:
         return
     counts = result_counts(results)
-    summary = (f"{operation}: {counts['added']} added, {counts['skipped']} skipped, "
+    deleted = sum(r.status == "deleted" for r in results)
+    modified = sum(r.status == "modified" for r in results)
+    completed = (f"{deleted} deleted" if operation == "Delete assignments" else
+                 f"{modified} modified" if operation == "Modify assignments" else f"{counts['added']} added")
+    summary = (f"{operation}: {completed}, {counts['skipped']} skipped, "
                f"{counts['failed']} failed (assignments).")
     if counts["failed"]:
         st.error(summary)
     elif counts["skipped"]:
         st.warning(summary)
-    elif counts["added"]:
+    elif counts["added"] or deleted or modified:
         st.success(summary)
     else:
         st.info(summary + " No source assignments or matching recurrence dates.")
     for result in results:
-        if result.status != "added":
+        if result.status not in ("added", "deleted", "modified"):
             provider = next((p["full_name"] for p in PROVIDERS if p["id"] == result.provider_id), "")
             session = "Full day" if result.session == "FULL" else (result.session or "")
             st.write(f"{result.entry_date} {provider} {session}: {result.message}")
@@ -76,7 +81,7 @@ def clear_transcript():
 
 
 st.title("TiaMD Physician Scheduler — POC")
-st.caption("Speak or type an ADD schedule, review the transcript, interpret it, then approve the proposed changes. No session means Full day.")
+st.caption("Speak or type ADD, DELETE, or MOVE; interpret, review, then approve. ADD without a session means Full day. DELETE without a session matches all existing sessions. Use the controls below for other modifications.")
 
 # Feedback is retained until the next operation, including through navigation.
 # Keep its changing child elements inside a stable block so adding feedback
@@ -190,6 +195,53 @@ with tab_entry:
             requested_preview = ("entry", chosen_id, entry_targets)
     entry_preview_slot = st.container()
 
+st.divider()
+st.subheader("4. Delete or modify existing assignments")
+st.caption("Filter existing assignments, then explicitly select the ones to change. Filter AM or PM to change only one half of a full day.")
+provider_names = {p['id']: p['full_name'] for p in PROVIDERS}
+location_names = {l['id']: l['name'] for l in LOCATIONS}
+manage_provider = st.selectbox("Filter provider", [None] + list(provider_names),
+                               format_func=lambda i: provider_names.get(i, "All providers"), key="manage_provider")
+manage_location = st.selectbox("Filter location", [None] + list(location_names),
+                               format_func=lambda i: location_names.get(i, "All locations"), key="manage_location")
+manage_start = st.date_input("Source start date", value=today, format="MM/DD/YYYY", key="manage_start")
+manage_end = st.date_input("Source end date (inclusive)", value=today, format="MM/DD/YYYY", key="manage_end")
+manage_session = st.selectbox("Filter session", [None, "AM", "PM"],
+                              format_func=lambda s: s or "All matching sessions", key="manage_session")
+try:
+    matching = assignment_actions.find_assignments(manage_start, manage_end, manage_provider,
+                                                   manage_location, manage_session)
+except ValueError as exc:
+    st.error(str(exc))
+    matching = []
+matching_by_id = {a['id']: a for a in matching}
+selection_key = "manage_selection_" + changes.input_signature(
+    (manage_provider, manage_location, manage_start, manage_end, manage_session))[:16]
+selected_groups = st.multiselect("Select existing assignments", list(matching_by_id), key=selection_key,
+    format_func=lambda i: (f"{matching_by_id[i]['provider_name']} | {matching_by_id[i]['location_name']} | "
+                          f"{changes._preview_date(matching_by_id[i]['entry_date'])} | "
+                          f"{'Full day' if matching_by_id[i]['half_day'] == 'FULL' else matching_by_id[i]['half_day']}"))
+if not matching:
+    st.info("No matching assignments. Adjust the source filters.")
+manage_action = st.radio("Action", ["DELETE", "MODIFY"], horizontal=True, key="manage_action")
+replacements = {}
+if manage_action == "MODIFY":
+    st.caption("Keep unchanged preserves each source value. A new date is an exact replacement for every selected assignment; conflicting destinations block the entire batch.")
+    replacements['provider_id'] = st.selectbox("New provider", [None] + list(provider_names),
+        format_func=lambda i: provider_names.get(i, "Keep unchanged"), key="manage_new_provider")
+    replacements['location_id'] = st.selectbox("New location", [None] + list(location_names),
+        format_func=lambda i: location_names.get(i, "Keep unchanged"), key="manage_new_location")
+    change_date = st.checkbox("Change date", key="manage_change_date")
+    replacement_date = st.date_input("New date", value=today, format="MM/DD/YYYY", disabled=not change_date, key="manage_new_date")
+    replacements['entry_date'] = replacement_date if change_date else None
+    replacements['session'] = st.selectbox("New session", [None, "AM", "PM", "FULL"],
+        format_func=lambda s: "Keep unchanged" if s is None else "Full day" if s == "FULL" else s,
+        key="manage_new_session")
+selected_source_ids = tuple(i for group in selected_groups for i in matching_by_id[group]['entry_ids'])
+if st.button("Preview selected changes", disabled=not selected_source_ids):
+    requested_preview = ("manage", manage_action, selected_source_ids, replacements)
+manage_preview_slot = st.container()
+
 # Evaluate all inputs after rendering every editor. A stale preview is discarded
 # before any approval button can execute, even if two widgets change together.
 source_inputs = {
@@ -198,6 +250,9 @@ source_inputs = {
     "copy_day_source": src, "copy_day_targets": day_targets,
     "copy_entry_id": chosen_id, "copy_entry_targets": entry_targets,
     "calendar_month": (year, month), "today": today,
+    "manage_filters": (manage_provider, manage_location, manage_start, manage_end, manage_session),
+    "manage_action": manage_action, "manage_sources": selected_source_ids,
+    "manage_replacements": replacements,
 }
 pending = st.session_state.get("pending_changes")
 if pending and pending.input_signature != changes.input_signature(source_inputs):
@@ -206,19 +261,28 @@ if pending and pending.input_signature != changes.input_signature(source_inputs)
     st.info("Inputs changed. The previous preview was discarded; generate a new preview.")
 if requested_preview:
     if requested_preview[0] == "transcript":
-        pending = changes.preview_add(st.session_state.transcript, PROVIDERS, LOCATIONS, source_inputs)
+        pending = assignment_actions.preview_command(st.session_state.transcript, PROVIDERS, LOCATIONS, source_inputs)
+    elif requested_preview[0] == "manage":
+        pending = assignment_actions.preview_existing(*requested_preview[1:], source_inputs)
     else:
         pending = changes.preview_copy(*requested_preview, source_inputs)
     st.session_state.pending_changes = pending
 if pending:
-    preview_slot = {
+    preview_slot = transcript_preview_slot if requested_preview and requested_preview[0] == "transcript" else {
         "Add schedule": transcript_preview_slot,
         "Copy day": day_preview_slot,
         "Copy assignment": entry_preview_slot,
-    }[pending.operation]
+        "Delete assignments": manage_preview_slot,
+        "Modify assignments": manage_preview_slot,
+    }.get(pending.operation, transcript_preview_slot)
+    # Keep command previews beside the transcript through subsequent reruns.
+    if st.session_state.get("preview_origin") == "transcript" and not requested_preview:
+        preview_slot = transcript_preview_slot
+    if requested_preview:
+        st.session_state.preview_origin = "transcript" if requested_preview[0] == "transcript" else "controls"
     with preview_slot:
         st.divider()
-        st.subheader("4. Review proposed changes")
+        st.subheader("5. Review proposed changes")
         st.caption(pending.operation + ". Nothing is saved until you approve.")
         totals = {status: sum(row.status == status for row in pending.rows) for status in ("valid", "conflict", "invalid")}
         st.write(f"{len(pending.rows)} assignments: {totals['valid']} valid, "
@@ -236,11 +300,11 @@ if pending:
             save_feedback(pending.operation, outcome.results, outcome.message, outcome.status)
             if outcome.status == "approved":
                 st.session_state.calendar_revision = st.session_state.get("calendar_revision", 0) + 1
-                if pending.operation == "Add schedule":
+                if st.session_state.get("preview_origin") == "transcript":
                     st.session_state.clear_transcript_after_save = True
-            # A successful ADD resets the entire draft on the next run. Other
+            # A successful command resets the entire draft on the next run. Other
             # outcomes refresh the iframe while keeping any unsaved voice draft.
-            if not (outcome.status == "approved" and pending.operation == "Add schedule"):
+            if not (outcome.status == "approved" and st.session_state.get("preview_origin") == "transcript"):
                 old_key = f"voice_recorder_{st.session_state.get('mic_revision', 0)}"
                 st.session_state.pop(old_key + "_output", None)
                 st.session_state.mic_revision = st.session_state.get("mic_revision", 0) + 1

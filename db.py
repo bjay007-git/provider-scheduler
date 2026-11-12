@@ -80,6 +80,16 @@ def init_db():
                 payload_hash TEXT NOT NULL,
                 approved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+
+            -- Additive migration: existing schedules and receipts are untouched.
+            CREATE TABLE IF NOT EXISTS approved_actions (
+                batch_id TEXT NOT NULL REFERENCES approved_batches(batch_id),
+                position INTEGER NOT NULL,
+                action TEXT NOT NULL CHECK(action IN ('ADD', 'DELETE', 'MODIFY')),
+                before_json TEXT NOT NULL,
+                after_json TEXT NOT NULL,
+                PRIMARY KEY (batch_id, position)
+            );
             """
         )
 
@@ -160,7 +170,7 @@ def is_mapped(provider_id, location_id):
 @dataclass(frozen=True)
 class WriteResult:
     entry_date: str
-    status: str  # added | conflict | invalid | error
+    status: str  # added | deleted | modified | conflict | invalid | error
     message: str
     provider_id: int | None = None
     session: str | None = None
@@ -209,11 +219,11 @@ def _sessions(session):
     return ("AM", "PM") if session == FULL_DAY else (session,)
 
 
-def _booking_conflict(conn, provider_id, entry_date, session):
+def _booking_conflict(conn, provider_id, entry_date, session, excluded_ids=()):
     bookings = {row["half_day"]: row["location_id"] for row in conn.execute(
-        "SELECT half_day, location_id FROM schedule_entries WHERE provider_id=? AND entry_date=?",
+        "SELECT id, half_day, location_id FROM schedule_entries WHERE provider_id=? AND entry_date=?",
         (provider_id, entry_date),
-    )}
+    ) if row["id"] not in excluded_ids}
     conflicts = [half for half in _sessions(session) if half in bookings]
     if not conflicts:
         return None
@@ -238,7 +248,8 @@ def add_entry(provider_id, location_id, entry_date, half_day, source="voice"):
     """Write one logical assignment. A full day commits both sessions or neither.
 
     Session is explicit here; only the ADD parser defaults omitted sessions.
-    Every write path, including copies and recurrence, calls this function.
+    Legacy copy/recurrence APIs use this function; approved batches share its
+    validation and insert primitives inside their own atomic transaction.
     """
     try:
         with get_conn() as conn:
@@ -259,7 +270,7 @@ def add_entry(provider_id, location_id, entry_date, half_day, source="voice"):
         return WriteResult(str(entry_date), "error", f"Database error: {exc}", provider_id, half_day)
 
 
-def get_month_entries(year, month):
+def get_month_entries(year, month, practice_id=1):
     start = f"{year:04d}-{month:02d}-01"
     if month == 12:
         end = f"{year + 1:04d}-01-01"
@@ -275,9 +286,10 @@ def get_month_entries(year, month):
             JOIN providers p ON p.id = se.provider_id
             JOIN locations l ON l.id = se.location_id
             WHERE se.entry_date >= ? AND se.entry_date < ?
+              AND p.practice_id=? AND l.practice_id=?
             ORDER BY se.entry_date, se.half_day
             """,
-            (start, end),
+            (start, end, practice_id, practice_id),
         ).fetchall()
         return [dict(r) for r in rows]
 

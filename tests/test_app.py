@@ -462,6 +462,132 @@ class StreamlitCase(unittest.TestCase):
         self.button('Cancel').click().run()
         self.assertEqual(db.get_month_entries(2027, 1), [])
 
+    def test_delete_command_preview_cancel_then_approval_preserves_other_half(self):
+        db.add_entry(1, 1, '2027-01-06', FULL_DAY)
+        self.app.session_state['cal_year'] = 2027
+        self.app.session_state['cal_month'] = 1
+        self.interpret('Delete Khan at CGH on 01/06/2027 morning')
+        self.assertEqual(len(db.get_month_entries(2027, 1)), 2)
+        table = self.app.dataframe[0].value
+        self.assertEqual(list(table['Action']), ['DELETE'])
+        self.assertIn('January 06, 2027 | AM', table.iloc[0]['Before'])
+        self.assertEqual(table.iloc[0]['After'], 'Deleted')
+        self.button('Cancel').click().run()
+        self.assertEqual(len(db.get_month_entries(2027, 1)), 2)
+        self.button('Interpret command').click().run()
+        self.button('Approve changes').click().run()
+        self.assert_clean()
+        self.assertIn('1 deleted, 0 skipped, 0 failed', self.app.success[0].value)
+        self.assertEqual([r['half_day'] for r in db.get_month_entries(2027, 1)], ['PM'])
+        self.assertEqual(self.calendar.call_args.kwargs['events'][0]['title'], 'SK-CGH-PM')
+        self.assertEqual(self.app.text_area[0].value, '')
+
+    def test_move_command_before_after_and_approval_refreshes_calendar(self):
+        db.add_entry(1, 1, '2027-01-06', FULL_DAY)
+        self.app.session_state['cal_year'] = 2027
+        self.app.session_state['cal_month'] = 1
+        self.interpret('Move Khan from CGH to Riverside Clinic on 01/06/2027 morning')
+        row = self.app.dataframe[0].value.iloc[0]
+        self.assertIn('City General Hospital', row['Before'])
+        self.assertIn('Riverside Clinic', row['After'])
+        self.assertEqual(len(db.get_month_entries(2027, 1)), 2)
+        self.button('Approve changes').click().run()
+        self.assert_clean()
+        self.assertIn('1 modified, 0 skipped, 0 failed', self.app.success[0].value)
+        self.assertEqual({e['title'] for e in self.calendar.call_args.kwargs['events']}, {'SK-CGH-PM', 'SK-RVC-AM'})
+
+    def setup_manage(self, session=None):
+        self.app.session_state['cal_year'] = 2027
+        self.app.session_state['cal_month'] = 1
+        self.app.session_state['manage_start'] = date(2027, 1, 6)
+        self.app.session_state['manage_end'] = date(2027, 1, 7)
+        self.app.session_state['manage_session'] = session
+        self.app.run()
+        self.assert_clean()
+
+    def widget(self, kind, key):
+        return next(w for w in getattr(self.app, kind) if w.key == key)
+
+    def test_structured_bulk_delete_preview_edit_and_cancel_never_write(self):
+        db.add_entry(1, 1, '2027-01-06', FULL_DAY)
+        db.add_entry(2, 1, '2027-01-07', 'AM')
+        self.setup_manage('AM')
+        selection = next(w for w in self.app.multiselect if w.key.startswith('manage_selection_'))
+        ids = [r['id'] for r in db.get_month_entries(2027, 1) if r['half_day'] == 'AM']
+        for source_id in ids:
+            selection.select(source_id)
+        self.app.run()
+        self.button('Preview selected changes').click().run()
+        self.assertEqual(len(self.app.dataframe[0].value), 2)
+        self.assertEqual(len(db.get_month_entries(2027, 1)), 3)
+        self.button('Edit').click().run()
+        self.assertFalse(any(b.label == 'Approve changes' for b in self.app.button))
+        self.button('Preview selected changes').click().run()
+        self.button('Cancel').click().run()
+        self.assertEqual(len(db.get_month_entries(2027, 1)), 3)
+        self.button('Preview selected changes').click().run()
+        self.button('Approve changes').click().run()
+        self.assert_clean()
+        self.assertIn('2 deleted, 0 skipped, 0 failed', self.app.success[0].value)
+        self.assertEqual([r['half_day'] for r in db.get_month_entries(2027, 1)], ['PM'])
+
+    def test_structured_modify_provider_location_date_and_session(self):
+        db.add_entry(1, 1, '2027-01-06', FULL_DAY)
+        self.setup_manage('AM')
+        source_id = next(r['id'] for r in db.get_month_entries(2027, 1) if r['half_day'] == 'AM')
+        next(w for w in self.app.multiselect if w.key.startswith('manage_selection_')).select(source_id).run()
+        self.widget('radio', 'manage_action').set_value('MODIFY').run()
+        self.widget('selectbox', 'manage_new_provider').select(2).run()
+        self.widget('selectbox', 'manage_new_location').select(3).run()
+        self.widget('checkbox', 'manage_change_date').check().run()
+        self.widget('date_input', 'manage_new_date').set_value(date(2027, 1, 8)).run()
+        self.widget('selectbox', 'manage_new_session').select('PM').run()
+        self.button('Preview selected changes').click().run()
+        table = self.app.dataframe[0].value
+        self.assertEqual(table.iloc[0]['Provider'], 'Dr. Michael Rao')
+        self.assertEqual(table.iloc[0]['Date'], 'January 08, 2027')
+        self.assertEqual(table.iloc[0]['Session'], 'PM')
+        self.assertIn('Dr. Sarah Khan', table.iloc[0]['Before'])
+        self.assertEqual(len(db.get_month_entries(2027, 1)), 2)
+        self.button('Approve changes').click().run()
+        self.assert_clean()
+        self.assertEqual({(r['provider_id'], r['location_id'], r['entry_date'], r['half_day'])
+                          for r in db.get_month_entries(2027, 1)},
+                         {(1, 1, '2027-01-06', 'PM'), (2, 3, '2027-01-08', 'PM')})
+
+    def test_structured_destination_input_invalidates_preview_and_invalid_mapping_blocks(self):
+        db.add_entry(1, 1, '2027-01-06', 'AM')
+        self.setup_manage('AM')
+        source_id = db.get_month_entries(2027, 1)[0]['id']
+        next(w for w in self.app.multiselect if w.key.startswith('manage_selection_')).select(source_id).run()
+        self.widget('radio', 'manage_action').set_value('MODIFY').run()
+        self.widget('selectbox', 'manage_new_location').select(2).run()
+        self.button('Preview selected changes').click().run()
+        self.assertFalse(self.button('Approve changes').disabled)
+        self.widget('selectbox', 'manage_new_provider').select(2).run()
+        self.assertFalse(any(b.label == 'Approve changes' for b in self.app.button))
+        self.button('Preview selected changes').click().run()
+        self.assert_clean()
+        self.assertTrue(self.button('Approve changes').disabled)
+        self.assertIn('not allowed', self.app.dataframe[0].value.iloc[0]['Validation status'])
+        self.assertEqual(db.get_month_entries(2027, 1)[0]['location_id'], 1)
+
+    def test_delete_stale_source_requires_new_review_without_writes(self):
+        db.add_entry(1, 1, '2027-01-06', FULL_DAY)
+        self.interpret('Delete Khan CGH 2027-01-06')
+        with db.get_conn() as conn:
+            conn.execute("UPDATE schedule_entries SET source='external' WHERE half_day='PM'")
+        self.button('Approve changes').click().run()
+        self.assert_clean()
+        self.assertEqual(len(db.get_month_entries(2027, 1)), 2)
+        self.assertTrue(any('Nothing saved' in e.value for e in self.app.error))
+        self.assertFalse(any(b.label == 'Approve changes' for b in self.app.button))
+
+    def test_unsupported_modify_voice_command_does_not_add(self):
+        self.interpret('Modify Khan CGH 2027-01-06 to afternoon')
+        self.assertTrue(self.button('Approve changes').disabled)
+        self.assertEqual(db.get_month_entries(2027, 1), [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -129,7 +129,7 @@ Set-Location 'C:\Users\bjaya\Desktop\Tiatech\Scheduler\Code'
 $stage3Python = Join-Path (Get-Location).Path '.venv ProviderScheduler\Scripts\python.exe'
 $stage3Scratch = Join-Path ([System.IO.Path]::GetTempPath()) ('scheduler-stage3-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $stage3Scratch | Out-Null
-Copy-Item -LiteralPath app.py,db.py,nlu_parser.py,command_parser.py,changes.py,scheduling.py,voice.py -Destination $stage3Scratch
+Copy-Item -LiteralPath app.py,db.py,nlu_parser.py,command_parser.py,assignment_actions.py,changes.py,scheduling.py,voice.py -Destination $stage3Scratch
 Write-Output "Disposable directory: $stage3Scratch"
 Push-Location -LiteralPath $stage3Scratch
 try {
