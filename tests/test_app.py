@@ -198,6 +198,10 @@ class StreamlitCase(unittest.TestCase):
         self.assertEqual(db.get_month_entries(2026, 12), [])
 
     def test_conflict_after_preview_requires_review_again(self):
+        # Keep the copy selector outside the conflict month so this exercises
+        # transaction rejection, rather than automatic source-input invalidation.
+        self.app.session_state['cal_year'] = 2026
+        self.app.session_state['cal_month'] = 11
         self.interpret()
         db.add_entry(1, 2, '2026-12-01', 'PM')
         self.button('Approve changes').click().run()
@@ -355,6 +359,9 @@ class StreamlitCase(unittest.TestCase):
         self.assertEqual(self.app.text_area[0].value, 'Khan RVC 2026-12-02 morning')
 
     def test_rejected_approval_keeps_recording_and_draft_for_correction(self):
+        # Adding December's conflict must not change the unrelated copy selector.
+        self.app.session_state['cal_year'] = 2026
+        self.app.session_state['cal_month'] = 11
         self.record_voice()
         original_key = self.mic.call_args.kwargs['key']
         self.button('Interpret command').click().run()
